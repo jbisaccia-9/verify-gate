@@ -131,6 +131,10 @@ src/verifygate/
   whatever it actually gets wrong, which is more useful than "parse error."
 - Text extraction from the PDF is what the gate compares, so a PDF that embeds
   the letter as an image would pass G4 with an empty string. Don't do that.
+- `serve` listens on localhost and won't start without `VERIFYGATE_WEBHOOK_SECRET`.
+  The secret is the last part of the webhook URL, so put TLS in front and keep
+  that URL out of proxy logs. A caller with the secret can prepare a packet,
+  never approve or send one.
 - Approval is a local JSON record with hashes. It proves *what* was approved,
   not *who* clicked — identity is your SSO's job, not this repo's.
 
