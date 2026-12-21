@@ -7,11 +7,13 @@
   demo     [--out DIR]           happy path for every seed employee (no send)
   counterexamples <DIR>          build the packets that must be refused
   check-dir <DIR> [--require-approval]   grade every packet; exit 1 if any fails
-  serve    [--port 8787] [--out DIR]     Monday.com webhook receiver (stdlib only)
+  serve    [--host 127.0.0.1] [--port 8787] [--out DIR]   Monday.com webhook receiver;
+           needs VERIFYGATE_WEBHOOK_SECRET, which goes in the webhook URL path
 """
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
 import sys
@@ -126,21 +128,41 @@ def cmd_check_dir(a):
     return 0 if failed == 0 else 1
 
 
-def cmd_serve(a):
-    out = Path(a.out)
+MAX_BODY = 1_000_000
+MIN_SECRET = 24
+
+
+def make_server(host: str, port: int, secret: str, out: Path, drafter: str) -> HTTPServer:
+    """The webhook receiver. Board webhooks let you set a URL but no headers,
+    so the shared secret is the URL path: https://<host>/<secret>."""
+    if len(secret) < MIN_SECRET:
+        raise ValueError(f"VERIFYGATE_WEBHOOK_SECRET must be at least {MIN_SECRET} characters")
     wh = _wh()
 
     class H(BaseHTTPRequestHandler):
         def do_POST(self):
-            n = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(n) or b"{}")
+            # compare_digest takes the same time however much of the secret matches
+            if not hmac.compare_digest(self.path.encode(), f"/{secret}".encode()):
+                return self._reply(404, {"error": "not found"})
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return self._reply(400, {"error": "bad Content-Length"})
+            if not 0 <= n <= MAX_BODY:
+                return self._reply(413, {"error": "body too large"})
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                return self._reply(400, {"error": "body is not JSON"})
+            if not isinstance(body, dict):
+                return self._reply(400, {"error": "body is not an object"})
             try:
                 r = parse_monday_webhook(body)
             except IntakeError as e:
                 return self._reply(400, {"error": str(e)})
             if isinstance(r, dict):                       # challenge handshake
                 return self._reply(200, r)
-            pk, v = prepare(r, wh, out, drafter=a.drafter)
+            pk, v = prepare(r, wh, out, drafter=drafter)
             self._reply(200, {"request_id": r.request_id, "gate_passed": v.passed,
                               "review": str(pk.review_path)})
 
@@ -153,10 +175,21 @@ def cmd_serve(a):
             self.wfile.write(data)
 
         def log_message(self, *args):
-            print(f"[{self.address_string()}] {args[0] % args[1:]}")
+            # The default line includes the path, which is the secret. Log without it.
+            print(f"[{self.address_string()}] {self.command or '-'} {args[2] if len(args) > 2 else ''}")
 
-    print(f"verify-gate webhook listening on :{a.port}, packets -> {out}")
-    HTTPServer(("0.0.0.0", a.port), H).serve_forever()
+    return HTTPServer((host, port), H)
+
+
+def cmd_serve(a):
+    out = Path(a.out)
+    try:
+        server = make_server(a.host, a.port, os.environ.get("VERIFYGATE_WEBHOOK_SECRET", ""), out, a.drafter)
+    except ValueError as e:
+        print(f"REFUSED: {e}", file=sys.stderr)
+        return 1
+    print(f"verify-gate webhook listening on {a.host}:{a.port}, packets -> {out}")
+    server.serve_forever()
 
 
 def main(argv=None) -> int:
@@ -182,7 +215,8 @@ def main(argv=None) -> int:
     s = sp.add_parser("counterexamples"); s.add_argument("dir"); s.set_defaults(fn=cmd_counterexamples)
     s = sp.add_parser("check-dir"); s.add_argument("dir")
     s.add_argument("--require-approval", action="store_true"); s.set_defaults(fn=cmd_check_dir)
-    s = sp.add_parser("serve"); s.add_argument("--port", type=int, default=8787); out(s)
+    s = sp.add_parser("serve"); s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8787); out(s)
     s.add_argument("--drafter", default="auto"); s.set_defaults(fn=cmd_serve)
 
     a = p.parse_args(argv)
